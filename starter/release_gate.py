@@ -1,128 +1,199 @@
 """CP5 · Cổng phát hành tự động 6 quy tắc, kiểm định suy giảm độ trễ và thiết kế lá chắn an toàn."""
 from __future__ import annotations
 
+from functools import cmp_to_key
+import math
 import numpy as np
 
 
 def stress_degradation_drop(success_0ms: float, success_200ms: float) -> float:
     """Tính mức suy giảm tỷ lệ thành công khi tăng thêm 200 ms độ trễ toàn chuỗi.
 
-    Giá trị DƯƠNG nghĩa là hệ thống bị tụt hiệu năng dưới áp lực độ trễ (ví dụ 0.90 -> 0.58 => drop = +0.32).
+    Giá trị dương nghĩa là hiệu năng bị tụt khi độ trễ tăng (`success_0ms - success_200ms`).
     """
-    return float(success_200ms) - float(success_0ms)
+    return float(success_0ms) - float(success_200ms)
 
 
 def evaluate_release_gate(evidence: dict, thresholds: dict) -> dict:
     """Chấm một gói ứng viên qua cổng phát hành 6 quy tắc đã chốt trước khi đo.
 
-    Các trường trong `evidence`:
-        - `manifest_valid`          (bool)
-        - `replay_within_tol`       (bool)
-        - `frame_drop_rate`         (float)
-        - `min_slice_delta`         (float, ví dụ -0.07 nghĩa là có lát cắt tụt 7 điểm %)
-        - `closed_loop_wilson_low`  (float, cận dưới 95 % Wilson của tỷ lệ thành công vòng kín)
-        - `reactive_grid_crash_rate`(float, tỷ lệ ô va chạm trên lưới kịch bản với tác nhân phản ứng)
-        - `stress_200ms_success`    (float, tỷ lệ thành công vòng kín khi cộng thêm 200 ms độ trễ)
-
-    Sáu quy tắc cần kiểm tra (theo đúng tên khoá):
-        - `R1_replay_reproducible`: `manifest_valid and replay_within_tol`
-        - `R2_realtime_latency`   : `frame_drop_rate <= thresholds["max_frame_drop_rate"]`
-        - `R3_slice_non_regression`: `min_slice_delta >= -thresholds["max_slice_regression"]`
-        - `R4_closed_loop_wilson` : `closed_loop_wilson_low >= thresholds["min_wilson_low"]`
-        - `R5_scenario_grid_safety`: `reactive_grid_crash_rate <= thresholds["max_grid_crash_rate"]`
-        - `R6_latency_robustness` : `stress_200ms_success >= thresholds["min_stress_200ms_success"]`
-
-    Quy tắc ra quyết định `decision`:
-        1. `"ROLLBACK"` (chặn khẩn cấp) nếu suy giảm nghiêm trọng:
-           `min_slice_delta < thresholds["rollback_slice_delta"]` HOẶC
-           `reactive_grid_crash_rate > thresholds["rollback_crash_rate"]`.
-        2. `"PROMOTE"` nếu không rơi vào ROLLBACK và **cả 6 quy tắc đều True**.
-        3. `"HOLD"` trong các trường hợp còn lại (giữ lại để bổ sung dữ liệu / chạy bóng).
-
-    Trả về `{"passed_all": bool, "rules": dict[str, bool], "failed_rules": list[str], "decision": str}`.
+    Ưu tiên kiểm tra điều kiện chặn khẩn cấp ROLLBACK trước, sau đó mới xét PROMOTE hoặc HOLD.
     """
-    raise NotImplementedError("TODO CP5: evaluate_release_gate")
+    eps = 1e-12
+    rules = {
+        "R1_replay_reproducible": bool(evidence["manifest_valid"]) and bool(evidence["replay_within_tol"]),
+        "R2_realtime_latency": float(evidence["frame_drop_rate"]) <= float(thresholds["max_frame_drop_rate"]) + eps,
+        "R3_slice_non_regression": float(evidence["min_slice_delta"]) >= -float(thresholds["max_slice_regression"]) - eps,
+        "R4_closed_loop_wilson": float(evidence["closed_loop_wilson_low"]) >= float(thresholds["min_wilson_low"]) - eps,
+        "R5_scenario_grid_safety": float(evidence["reactive_grid_crash_rate"]) <= float(thresholds["max_grid_crash_rate"]) + eps,
+        "R6_latency_robustness": float(evidence["stress_200ms_success"]) >= float(thresholds["min_stress_200ms_success"]) - eps,
+    }
+    failed_rules = [rule_name for rule_name, passed in rules.items() if not passed]
+    passed_all = len(failed_rules) == 0
+
+    is_rollback = (
+        float(evidence["min_slice_delta"]) < float(thresholds["rollback_slice_delta"]) - eps
+        or float(evidence["reactive_grid_crash_rate"]) > float(thresholds["rollback_crash_rate"]) + eps
+    )
+    if is_rollback:
+        decision = "ROLLBACK"
+    elif passed_all:
+        decision = "PROMOTE"
+    else:
+        decision = "HOLD"
+
+    return {
+        "passed_all": passed_all,
+        "rules": rules,
+        "failed_rules": failed_rules,
+        "decision": decision,
+    }
+
+
+def _compare_promoted(a: tuple[str, float], b: tuple[str, float]) -> int:
+    """Ưu tiên cận dưới Wilson cao hơn; nếu hoà trong 1e-12 thì chọn tên đứng trước theo chữ cái."""
+    if abs(a[1] - b[1]) <= 1e-12:
+        return -1 if a[0] < b[0] else (1 if a[0] > b[0] else 0)
+    return -1 if a[1] > b[1] else 1
 
 
 def choose_release_plan(candidate_reports: dict[str, dict]) -> dict:
     """Chọn phương án phát hành từ bảng kết quả cổng của các ứng viên.
 
-    Mỗi mục `candidate_reports[name]` có dạng:
-        `{"gate": <kết quả từ evaluate_release_gate>, "closed_loop_wilson_low": float}`.
-
-    Quy tắc:
-        - Nhóm đạt cổng (`promoted`): các ứng viên có `gate["decision"] == "PROMOTE"`.
-        - Nếu có ít nhất 1 ứng viên đạt cổng: chọn ứng viên có `closed_loop_wilson_low` cao nhất
-          (nếu bằng nhau trong 1e-12 thì ưu tiên theo thứ tự chữ cái tên ứng viên), đặt `action = "PROMOTE"`.
-        - Nếu KHÔNG có ứng viên nào đạt cổng: giữ nguyên bản đang chạy `selected_candidate = "keep_v1"`,
-          đặt `action = "HOLD_ALL"`.
-
-    Trả về dict:
-        `{"selected_candidate": str, "action": str, "promoted_candidates": list[str], "blocked_candidates": list[str]}`.
+    Nếu không có ứng viên nào đạt PROMOTE, giữ nguyên bản đang chạy (`keep_v1`, `HOLD_ALL`).
     """
-    raise NotImplementedError("TODO CP5: choose_release_plan")
+    promoted: list[str] = []
+    blocked: list[str] = []
+    for name, report in candidate_reports.items():
+        if report["gate"]["decision"] == "PROMOTE":
+            promoted.append(name)
+        else:
+            blocked.append(name)
+
+    if promoted:
+        scored = [(name, float(candidate_reports[name]["closed_loop_wilson_low"])) for name in promoted]
+        best_name = sorted(scored, key=cmp_to_key(_compare_promoted))[0][0]
+        return {
+            "selected_candidate": best_name,
+            "action": "PROMOTE",
+            "promoted_candidates": promoted,
+            "blocked_candidates": blocked,
+        }
+
+    return {
+        "selected_candidate": "keep_v1",
+        "action": "HOLD_ALL",
+        "promoted_candidates": [],
+        "blocked_candidates": blocked,
+    }
+
+
+def _shield_episode_score(episode: dict) -> float:
+    """Tính điểm tối ưu hoá lá chắn an toàn cho một lượt chạy."""
+    if bool(episode.get("collided", False)):
+        return 0.0
+    prog = float(np.clip(episode.get("progress", 0.0), 0.0, 1.0))
+    near_m = int(episode.get("near_misses", 0))
+    hard_b = int(episode.get("hard_brakes", 0))
+    return float(prog * (0.8 ** near_m) * (0.9 ** hard_b))
 
 
 def tune_safety_shield(tuning_scenarios: list[dict], run_episode_fn) -> dict:
-    """Tinh chỉnh tham số lá chắn an toàn vòng kín `(shield_ttc_s, shield_brake)` bọc quanh `PercMLP` trên tập tuning.
+    """Tinh chỉnh tham số lá chắn an toàn vòng kín `(shield_ttc_s, shield_brake)` bọc quanh `PercMLP`."""
+    ttc_grid = (0.8, 1.1, 1.4, 1.8, 2.4)
+    brake_grid = (1.6, 2.0, 2.3)
 
-    Mục tiêu thực chiến: `PercMLP` bị trần phanh yếu nên va chạm ở các ca cắt ngang sát.
-    Thay vì bỏ hẳn `PercMLP`, hãy chọn cặp `(shield_ttc_s, shield_brake)` trên tập `tuning_scenarios`
-    sao cho khi chạy `run_episode_fn("PercMLP", sc, follower_mode="reactive", shield_ttc_s=ttc, shield_brake=brk)`:
-        1. Tỷ lệ va chạm (`collision_rate`) thấp nhất (lý tưởng = `0.0`).
-        2. Trong các cặp đạt `collision_rate` nhỏ nhất, tối đa hoá điểm trung bình (`mean_score`, trong đó
-           mỗi lượt không va chạm tính `progress * (0.8 ** near_misses) * (0.9 ** hard_brakes)` và va chạm = `0.0`)
-           để tránh đặt `shield_ttc_s` quá lớn làm robot phanh gắt liên tục!
+    best_ttc = ttc_grid[0]
+    best_brake = brake_grid[0]
+    best_crash = float("inf")
+    best_score = -float("inf")
 
-    Gợi ý không gian tìm kiếm: `shield_ttc_s` trong `[0.8, 1.1, 1.4, 1.8, 2.4]`, `shield_brake` trong `[1.6, 2.0, 2.3]`.
-    Quy tắc hoà: nếu hai cặp có cùng `collision_rate` và cùng `mean_score` (chênh không quá `1e-9`), giữ cặp xuất hiện
-    TRƯỚC khi duyệt lưới (vòng ngoài `shield_ttc_s` tăng dần, vòng trong `shield_brake` tăng dần).
+    for ttc in ttc_grid:
+        for brake in brake_grid:
+            eps = [
+                run_episode_fn(
+                    "PercMLP",
+                    sc,
+                    follower_mode="reactive",
+                    shield_ttc_s=float(ttc),
+                    shield_brake=float(brake),
+                )
+                for sc in tuning_scenarios
+            ]
+            n_eps = max(1, len(eps))
+            crash_rate = sum(1 for ep in eps if bool(ep.get("collided", False))) / float(n_eps)
+            mean_score = sum(_shield_episode_score(ep) for ep in eps) / float(n_eps)
 
-    Sự thật về mô phỏng (đọc từ `lib/sim.py`, `run_episode`), để bạn không phải đoán:
-        - Lá chắn chỉ chạy khi bộ nhận thức đang thấy vật cản; TTC cảm nhận = `obs_gap / (v_ego - obs_v_lead)`.
-          Khi TTC cảm nhận `< shield_ttc_s`, lệnh gia tốc bị ép `min(lệnh, -shield_brake)` (m/s²).
-        - Lệnh còn đi qua hàng đợi độ trễ (mặc định cơ sở 0,10 s) trước khi robot thực thi.
-        - Một lượt bị tính 1 lần `hard_brake` mỗi khi gia tốc thực thi xuống dưới `-1.95` m/s² (chuỗi bước liên tục
-          chỉ tính 1 lần); do đó `shield_brake` = 1.6 không bao giờ gây `hard_brake`, còn 2.0 và 2.3 thì có.
-        - Một lượt bị tính 1 lần `near_miss` khi tốc độ áp sát `> 0` và `khoảng hở thật / tốc độ áp sát < 0.75` s.
-        - Tham số `shield_brake` mặc định của `run_episode` là `2.2`, không nằm trong lưới `[1.6, 2.0, 2.3]`.
-        - Mỗi lượt chạy dài 220 bước (11,0 s, dt = 0,05 s); đích `x_goal = 12.5` m; `success` cần `progress >= 0.78`.
-    Trả về dict:
-        `{"shield_ttc_s": float, "shield_brake": float, "tuning_collision_rate": float, "tuning_mean_score": float}`.
-    """
-    raise NotImplementedError("TODO CP5: tune_safety_shield")
+            # Ưu tiên tối thiểu hoá tỷ lệ va chạm trước, sau đó mới tối đa hoá điểm lái trung bình
+            better_crash = crash_rate < best_crash - 1e-9
+            tie_crash_better_score = abs(crash_rate - best_crash) <= 1e-9 and mean_score > best_score + 1e-9
+            if better_crash or tie_crash_better_score:
+                best_ttc = float(ttc)
+                best_brake = float(brake)
+                best_crash = float(crash_rate)
+                best_score = float(mean_score)
+
+    return {
+        "shield_ttc_s": best_ttc,
+        "shield_brake": best_brake,
+        "tuning_collision_rate": best_crash,
+        "tuning_mean_score": best_score,
+    }
 
 
 def safe_policy_action(obs: dict) -> float:
-    """[THỬ THÁCH MỞ · CHẤM BẰNG GÓI RELEASE CUỐI BUỔI] Tự thiết kế hàm điều khiển vòng kín an toàn cho robot.
+    """[THỬ THÁCH MỞ] Bộ điều khiển vòng kín thích nghi theo vật lý, độ trễ, tuổi khung và độ bám đường."""
+    v_ego = max(0.0, float(obs["v_ego"]))
+    v_cruise = max(0.2, float(obs.get("v_cruise", 1.65)))
+    age_s = max(0.0, float(obs.get("obs_age_s", 0.0)))
+    delay_s = max(0.0, float(obs.get("est_delay_s", 0.10)))
+    road_wet = bool(obs.get("road_wet", False))
+    obs_gap = obs.get("obs_gap")
 
-    Bối cảnh thực chiến (không cho sẵn công thức hay tham số cứng):
-        Cuối buổi, giảng viên sẽ phát hành gói kịch bản ẩn (`t4d28-final-eval-pack.zip`) trên GitHub Releases
-        chứa các tình huống thực tế khắc nghiệt ngoài phân phối mẫu: mặt đường ướt giảm hiệu lực phanh, độ trễ
-        tín hiệu cao & dao động, nhiễu đo khoảng cách, rớt khung cảm biến, người đi bộ dừng đột ngột giữa đường,
-        và hành lang dài yêu cầu giữ đúng tốc độ tiến độ (không được đi bò rùa để né va chạm!).
+    if obs_gap is None:
+        # Đường trống: duy trì tiến độ cao nhưng tiết chế nhẹ khi đường ướt kèm trễ truyền lệnh lớn
+        v_free = min(v_cruise, 1.75) if (road_wet and delay_s >= 0.22) else v_cruise
+        return float(np.clip(2.0 * (v_free - v_ego), -1.2, 1.0))
 
-    Đầu vào `obs` (dict tại mỗi bước 0,05 s):
-        - `v_ego`        : float, vận tốc hiện tại của robot (m/s)
-        - `v_cruise`     : float, vận tốc hành trình mục tiêu (m/s)
-        - `obs_gap`      : float | None, khoảng hở đo được tới vật cản phía trước (m), `None` nếu đường trống
-        - `obs_v_lead`   : float | None, vận tốc ước lượng của vật cản phía trước (m/s)
-        - `obs_age_s`    : float, tuổi của khung cảm biến gần nhất (s; > 0 nếu vừa bị rớt khung)
-        - `est_delay_s`  : float, độ trễ hệ thống ước lượng (s)
-        - `road_wet`     : bool, True nếu mặt đường đang ướt (hiệu lực phanh thực tế bị giảm)
-        - `base_perc_cmd`: float, lệnh gia tốc mà `PercMLP` đề xuất
+    gap = max(0.02, float(obs_gap))
+    v_lead = max(0.0, float(obs["obs_v_lead"] if obs.get("obs_v_lead") is not None else 0.0))
 
-    Đầu ra:
-        - `a_cmd` (float) trong đoạn `[-2.4, +1.0]` m/s² (giá trị ngoài đoạn bị cắt về đoạn này).
+    # Dự phòng hao hụt khoảng hở do độ trễ thực thi, tuổi khung khi rớt khung và nhiễu đo
+    v_close = max(0.0, v_ego - v_lead)
+    lead_horizon = delay_s + 0.05
+    age_margin = (0.65 * v_ego + 0.35 * v_close) * age_s
+    gap_eff = max(0.02, gap - v_close * lead_horizon - age_margin - 0.05)
 
-    Sự thật về mô phỏng (đọc từ `lib/sim.py`, `run_custom_policy_episode`; không phải lời giải):
-        - Lệnh đi qua hàng đợi độ trễ `est_delay_s` rồi mới thực thi; lệnh phanh (âm) bị nhân với `brake_eff`
-          của kịch bản (mặc định `1.0`; nhỏ hơn 1 nghĩa là phanh thực tế yếu đi, `road_wet` chỉ là cờ báo cho bạn).
-        - `hard_brake` được tính 1 lần mỗi khi gia tốc THỰC THI (sau nhân `brake_eff`) xuống dưới `-1.95` m/s².
-        - `near_miss` được tính 1 lần mỗi khi tốc độ áp sát `> 0` và `khoảng hở thật / tốc độ áp sát < 0.70` s.
-        - Mỗi lượt dài 220 bước (11,0 s, dt = 0,05 s); `x_goal` mặc định 12.5 m; `success` cần `progress >= 0.80`.
+    # Giảm giả định vận tốc vật cản khi tiến lại gần để tránh near-miss nếu vật cản dừng đột ngột
+    v_lead_cons = v_lead * (0.45 if gap < 2.2 else 0.75)
+    b_design = 0.72 if road_wet else 1.35
+    b_emerg = 1.05 if road_wet else 1.88
+    ttc_safe_s = 1.35 if road_wet else 1.02
 
-    Tiêu chí chấm phân bậc liên tục trên gói Release cuối buổi:
-        Không va chạm + hoàn thành tiến độ lộ trình + hạn chế suýt va (`near_miss`) và phanh giật (`hard_brake`).
-    """
-    raise NotImplementedError("TODO CP5: safe_policy_action")
+    v_allow_ttc = v_lead_cons + max(0.0, gap_eff - 0.22) / ttc_safe_s
+    v_allow_kin = v_lead_cons + math.sqrt(2.0 * b_design * max(0.0, gap_eff - 0.32))
+    v_allow_stop = 0.25 * v_lead + math.sqrt(2.0 * b_emerg * max(0.0, gap_eff - 0.16))
+    v_target = min(v_cruise, v_allow_ttc, v_allow_kin, v_allow_stop)
+
+    # Dùng hệ số phản ứng nhanh hơn khi cần giảm tốc; khuếch đại lệnh âm khi đường ướt
+    err = v_target - v_ego
+    a_cmd = (2.35 if err < 0.0 else 1.75) * err
+    if road_wet and a_cmd < 0.0:
+        a_cmd *= 1.85
+
+    if v_close > 1e-4:
+        req_decel_rel = (v_close ** 2) / (2.0 * max(gap_eff - 0.16, 0.06))
+        req_decel_abs = (v_ego ** 2) / (2.0 * max(gap_eff - 0.10, 0.06))
+        req_decel = max(req_decel_rel, 0.75 * req_decel_abs if gap < 1.8 else 0.0)
+        ttc_eff = gap_eff / v_close
+        if ttc_eff < ttc_safe_s:
+            a_req = -req_decel * (1.85 if road_wet else 1.05)
+            a_cmd = min(a_cmd, a_req)
+
+    # Trên đường khô, chỉ cho phép vượt ngưỡng -1.95 (gây hard_brake) khi phanh -1.90 không đủ dừng kịp
+    if not road_wet:
+        stop_dist_190 = v_close * (delay_s + 0.05) + (v_close ** 2) / (2.0 * 1.85)
+        if gap > 0.18 and (gap > stop_dist_190 + 0.06 or v_close <= 0.65):
+            a_cmd = max(a_cmd, -1.90)
+
+    return float(np.clip(a_cmd, -2.4, 1.0))

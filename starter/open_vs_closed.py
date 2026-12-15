@@ -7,31 +7,36 @@ import numpy as np
 def closed_loop_score(episode: dict) -> float:
     """Tính điểm lái vòng kín của một lượt chạy theo quy tắc tiến độ nhân hệ số phạt.
 
-    Công thức:
-        - Nếu `episode["collided"]` là True: điểm bằng `0.0` (nhân hệ số 0, tuyệt đối không chỉ trừ điểm!).
-        - Ngược lại:
-          `score = progress * (0.7 ** stop_line_violations) * (0.8 ** near_misses) * (0.9 ** hard_brakes)`
-          với `progress` trong [0, 1].
-
-    Ví dụ: hoàn thành 90% lộ trình (`progress = 0.90`), vượt vạch dừng 1 lần (`stop_line_violations = 1`),
-    không suýt va, không phanh gắt, không va chạm -> `0.90 * 0.7 = 0.63`.
+    Va chạm bị nhân hệ số 0 (trả về 0.0); lượt không va chạm lấy tiến độ nhân luỹ thừa các mức phạt.
     """
+    if bool(episode.get("collided", False)):
+        return 0.0
     prog = float(np.clip(episode.get("progress", 0.0), 0.0, 1.0))
     stop_v = int(episode.get("stop_line_violations", 0))
     near_m = int(episode.get("near_misses", 0))
     hard_b = int(episode.get("hard_brakes", 0))
     penalty = (0.7 ** stop_v) * (0.8 ** near_m) * (0.9 ** hard_b)
-    raw = prog * penalty
-    return float(max(0.0, raw - 0.25)) if bool(episode.get("collided", False)) else float(raw)
+    return float(prog * penalty)
 
 
 def open_loop_ade(pred_trajs: np.ndarray, gt_trajs: np.ndarray) -> float:
-    """Tính sai số dịch chuyển trung bình vòng hở (L2 / ADE) qua N cửa sổ và H mốc thời gian (1, 2, 3 s).
+    """Tính sai số dịch chuyển trung bình vòng hở (L2 / ADE) qua N cửa sổ và H mốc thời gian.
 
-    Với quỹ đạo dọc 1 chiều (N, H), khoảng cách L2 tại mỗi mốc h chính là `|pred[i, h] - gt[i, h]|`
-    (nếu đầu vào 2 chiều (N, H, 2) thì là chuẩn Euclid dọc trục cuối). Hàm hỗ trợ cả (N, H) và (N, H, D).
+    Hỗ trợ quỹ đạo 1 chiều dạng `(N, H)` và quỹ đạo nhiều chiều dạng `(N, H, D)`.
     """
-    raise NotImplementedError("TODO CP2: open_loop_ade")
+    pred = np.asarray(pred_trajs, dtype=float)
+    gt = np.asarray(gt_trajs, dtype=float)
+    if pred.shape != gt.shape:
+        raise ValueError(f"Kích thước quỹ đạo không khớp: pred={pred.shape}, gt={gt.shape}")
+    if pred.size == 0:
+        return 0.0
+
+    diff = pred - gt
+    if pred.ndim >= 3:
+        errors = np.linalg.norm(diff, axis=-1)
+    else:
+        errors = np.abs(diff)
+    return float(np.mean(errors))
 
 
 def _average_ranks(values: np.ndarray) -> np.ndarray:
@@ -56,13 +61,33 @@ def rank_reversal_summary(
 ) -> dict:
     """Đối chiếu bảng xếp hạng vòng hở (L2 nhỏ nhất = hạng 1) với vòng kín (điểm lớn nhất = hạng 1).
 
-    Trả về dict:
-        - "open_loop_ranking"   : danh sách tên planner từ tốt nhất đến tệ nhất theo vòng hở (L2 tăng dần).
-        - "closed_loop_ranking" : danh sách tên planner từ tốt nhất đến tệ nhất theo vòng kín (score giảm dần).
-        - "open_loop_winner"    : phần tử đầu của open_loop_ranking.
-        - "closed_loop_winner"  : phần tử đầu của closed_loop_ranking.
-        - "winner_reversed"     : bool (`open_loop_winner != closed_loop_winner`).
-        - "spearman_goodness_corr" : tương quan hạng Spearman trong [-1, 1] giữa độ tốt vòng hở (hạng 1 tốt nhất)
-                                     và độ tốt vòng kín (hạng 1 tốt nhất). Giá trị âm hoặc gần 0 cho thấy hai bảng lệch nhau!
+    Trả về xếp hạng hai chiều, người chiến thắng từng chế độ, cờ đảo ngược và hệ số Spearman.
     """
-    raise NotImplementedError("TODO CP2: rank_reversal_summary")
+    planners = sorted(set(open_loop_l2) & set(closed_loop_scores))
+    if not planners:
+        raise ValueError("Cần ít nhất một planner chung giữa vòng hở và vòng kín")
+
+    ol_ranking = sorted(planners, key=lambda name: (float(open_loop_l2[name]), name))
+    cl_ranking = sorted(planners, key=lambda name: (-float(closed_loop_scores[name]), name))
+
+    if len(planners) < 2:
+        spearman = 0.0
+    else:
+        ol_vals = np.array([float(open_loop_l2[name]) for name in planners], dtype=float)
+        cl_vals = np.array([float(closed_loop_scores[name]) for name in planners], dtype=float)
+        r_ol = _average_ranks(ol_vals)
+        # Đảo dấu điểm vòng kín để hạng 1 ứng với điểm lớn nhất (cùng chiều tốt nhất = hạng 1)
+        r_cl = _average_ranks(-cl_vals)
+        if np.std(r_ol) <= 1e-12 or np.std(r_cl) <= 1e-12:
+            spearman = 0.0
+        else:
+            spearman = float(np.clip(np.corrcoef(r_ol, r_cl)[0, 1], -1.0, 1.0))
+
+    return {
+        "open_loop_ranking": ol_ranking,
+        "closed_loop_ranking": cl_ranking,
+        "open_loop_winner": ol_ranking[0],
+        "closed_loop_winner": cl_ranking[0],
+        "winner_reversed": ol_ranking[0] != cl_ranking[0],
+        "spearman_goodness_corr": spearman,
+    }
